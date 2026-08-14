@@ -8,10 +8,13 @@ dependencies = [
     "uvicorn[standard]>=0.32,<1.0",
     "pydantic>=2.9,<3.0",
     "pydantic-settings>=2.6,<3.0",
+    "email-validator>=2.2,<3.0",
     "sqlalchemy>=2.0,<3.0",
     "psycopg[binary]>=3.2,<4.0",
     "alembic>=1.13,<2.0",
     "redis>=5.1,<6.0",
+    "argon2-cffi>=23.1,<24.0",
+    "pyjwt>=2.9,<3.0",
 ]
 
 [project.optional-dependencies]
@@ -42,7 +45,11 @@ extend-exclude = ["alembic/versions"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
-ignore = []
+# B008: FastAPI's `Depends(...)` in argument defaults is the framework's
+# documented, idiomatic pattern (the call is intentionally evaluated once at
+# route-declaration time) -- not the mutable-default-argument bug B008 exists
+# to catch.
+ignore = ["B008"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["app"]
