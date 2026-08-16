@@ -1,9 +1,12 @@
 from collections.abc import Generator
 
 import pytest
+import redis as redis_lib
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import Session, sessionmaker
+
+import app.cache.redis as redis_cache
 
 # Import models so they're registered on Base.metadata before create_all.
 import app.models  # noqa: F401
@@ -78,8 +81,42 @@ def db_session() -> Generator[Session, None, None]:
         connection.close()
 
 
+# A dedicated Redis logical DB (index 15, well away from the default 0 a
+# developer would normally use) so tests never depend on -- or pollute --
+# whatever Redis a developer has running locally, mirroring the Postgres
+# "<db>_test" pattern above. A real Redis server must be reachable at
+# REDIS_URL (e.g. `docker compose up -d redis`) before running pytest.
+_TEST_REDIS_DB_INDEX = 15
+
+
+def _test_redis_url() -> str:
+    base_url = get_settings().redis_url
+    root, _, _db_index = base_url.rpartition("/")
+    return f"{root}/{_TEST_REDIS_DB_INDEX}"
+
+
 @pytest.fixture
-def client(db_session: Session) -> Generator[TestClient, None, None]:
+def redis_client(monkeypatch: pytest.MonkeyPatch) -> Generator[redis_lib.Redis, None, None]:
+    """Points app.cache.redis.redis_client at the isolated test DB for the
+    duration of one test, flushing it before and after. Monkeypatching the
+    module attribute (rather than passing a client around) works because
+    app/cache/redis.py's safe_* helpers look up `redis_client` as a module
+    global at call time, not at import time.
+    """
+    test_client = redis_lib.Redis.from_url(_test_redis_url(), decode_responses=True)
+    test_client.flushdb()
+    monkeypatch.setattr(redis_cache, "redis_client", test_client)
+    try:
+        yield test_client
+    finally:
+        test_client.flushdb()
+        test_client.close()
+
+
+@pytest.fixture
+def client(
+    db_session: Session, redis_client: redis_lib.Redis
+) -> Generator[TestClient, None, None]:
     def override_get_db() -> Generator[Session, None, None]:
         yield db_session
 
