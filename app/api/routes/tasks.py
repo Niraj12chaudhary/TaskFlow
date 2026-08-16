@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
+from app.cache import task_cache
 from app.db.session import get_db
 from app.models.task import Task, TaskStatus
 from app.models.user import User
@@ -68,7 +69,13 @@ def create_project_task(
     current_user: User = Depends(get_current_user),
 ) -> Task:
     project = project_service.get_owned_project(db, project_id, current_user.id)
-    return task_service.create_task(db, project, payload)
+    task = task_service.create_task(db, project, payload)
+    # Invalidate only after the commit above has succeeded -- a new task can
+    # change any of the caller's cached GET /tasks variants (unfiltered,
+    # every status/assignee/date-range combination, any page), so the whole
+    # namespace is invalidated rather than guessing which entries changed.
+    task_cache.invalidate_user_task_cache(current_user.id)
+    return task
 
 
 @project_tasks_router.get("", response_model=TaskListResponse)
@@ -78,6 +85,9 @@ def list_project_tasks(
     current_user: User = Depends(get_current_user),
     filters: TaskFilters = Depends(get_task_filters),
 ) -> TaskListResponse:
+    # Intentionally NOT cached -- only the global GET /tasks listing is a
+    # stated assignment requirement to be cache-backed. Caching this too
+    # would double the surface needing invalidation for no required benefit.
     project_service.get_owned_project(db, project_id, current_user.id)
     items, total = task_service.list_tasks(db, current_user.id, filters, project_id=project_id)
     return _paginated_response(items, total, filters)
@@ -89,8 +99,14 @@ def list_tasks(
     current_user: User = Depends(get_current_user),
     filters: TaskFilters = Depends(get_task_filters),
 ) -> TaskListResponse:
+    cache_key, cached = task_cache.get_cached_task_list(current_user.id, filters)
+    if cached is not None:
+        return cached
+
     items, total = task_service.list_tasks(db, current_user.id, filters)
-    return _paginated_response(items, total, filters)
+    response = _paginated_response(items, total, filters)
+    task_cache.set_cached_task_list(current_user.id, cache_key, response)
+    return response
 
 
 @tasks_router.get("/{task_id}", response_model=TaskRead)
@@ -110,7 +126,18 @@ def update_task(
     current_user: User = Depends(get_current_user),
 ) -> Task:
     task = task_service.get_task_for_owner(db, task_id, current_user.id)
-    return task_service.update_task(db, task, payload)
+    updated = task_service.update_task(db, task, payload)
+    # current_user.id is the task's project's owner_id here -- get_task_for_
+    # owner already proved that. A status/assignee/due_date change (the
+    # fields GET /tasks can filter/reassign on) can move this task in or out
+    # of any cached filtered view or page, so the whole namespace goes stale,
+    # not just one guessed entry. Reassignment doesn't need a *second*
+    # user's cache invalidated: only the project owner can ever see this
+    # task via GET /tasks at all (see README "Authorization"), so an
+    # assignee who isn't the owner never had a cached view of it to begin
+    # with.
+    task_cache.invalidate_user_task_cache(current_user.id)
+    return updated
 
 
 @tasks_router.delete("/{task_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -121,3 +148,4 @@ def delete_task(
 ) -> None:
     task = task_service.get_task_for_owner(db, task_id, current_user.id)
     task_service.delete_task(db, task)
+    task_cache.invalidate_user_task_cache(current_user.id)
