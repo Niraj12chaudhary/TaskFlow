@@ -1,8 +1,9 @@
 # TaskFlow
 
 Task Management API with Notifications — a backend take-home assignment implemented
-incrementally, phase by phase. This README reflects **Phase 1 (project foundation)** and
-**Phase 2 (domain models, authentication, project CRUD/authorization)**.
+incrementally, phase by phase. This README reflects **Phase 1 (project foundation)**,
+**Phase 2 (domain models, authentication, project CRUD/authorization)**, and **Phase 3
+(task CRUD, task authorization, filtering, and pagination)**.
 
 ## Phase status
 
@@ -10,8 +11,11 @@ incrementally, phase by phase. This README reflects **Phase 1 (project foundatio
   Alembic, Docker Compose, `GET /`, `GET /health`.
 - **Phase 2 — done.** `User`/`Project`/`Task`/`Notification` models and relationships, JWT
   authentication (signup/login/current-user), full Project CRUD, and per-owner authorization.
-- **Not yet implemented:** Task CRUD/filtering, Redis-backed caching, Celery notification jobs,
-  `/metrics`, CI pipeline, deployment. See "What's next" at the bottom.
+- **Phase 3 — done.** Full Task CRUD, task authorization (reusing Phase 2's ownership model),
+  `GET /tasks` filtering (status, assignee, due-date range, composable) with pagination and
+  deterministic ordering.
+- **Not yet implemented:** Redis-backed caching, Celery notification jobs, `/metrics`, CI
+  pipeline, deployment. See "What's next" at the bottom.
 
 ## Architecture overview
 
@@ -22,7 +26,8 @@ app/
 │   ├── deps.py            # Shared request dependencies (get_current_user)
 │   └── routes/             # HTTP layer — one router module per resource area
 │       ├── auth.py           # signup / login / me
-│       └── projects.py       # project CRUD
+│       ├── projects.py       # project CRUD
+│       └── tasks.py          # task CRUD, filtering, pagination
 ├── core/
 │   ├── config.py          # Pydantic Settings
 │   ├── logging.py
@@ -149,14 +154,21 @@ code):
   is meaningless.
 - Deleting a **user** also cascades to **notifications addressed to them**.
 
-**Indexing decisions:** every foreign key is indexed (`owner_id`, `project_id`, `assignee_id`,
-`user_id`, `task_id` on notifications). `Task.status`, `Task.assignee_id`, and `Task.due_date` are
-indexed because the assignment explicitly requires `GET /tasks` to filter by status, assignee, and
-due-date range in a later phase. `Notification.created_at` is indexed since a notifications list
-is almost certainly ordered by recency. No composite indexes were added yet — the actual query
-shapes (e.g. does task filtering scope by project first?) aren't implemented until the Task
-phase, and a composite index chosen before that exists is a guess. Revisit once that endpoint's
-real query patterns are known.
+**Indexing decisions:** every foreign key is indexed (`owner_id`, `assignee_id`, `user_id`,
+`task_id` on notifications). `Task.status`, `Task.assignee_id`, and `Task.due_date` are indexed
+individually to support `GET /tasks` filtering by each. `Notification.created_at` is indexed
+since a notifications list is almost certainly ordered by recency.
+
+`Task.project_id` is *not* a single-column index — it's the leading column of a composite
+`(project_id, created_at)` index instead (added in Phase 3, once the real query shape existed):
+`GET /projects/{id}/tasks` filters by `project_id` and orders by `created_at`, so this one index
+satisfies both in a single index scan (verified with `EXPLAIN` — see "Task query design" below),
+and it still serves any plain `WHERE project_id = ...` lookup via the leftmost-prefix rule, so a
+separate single-column index would be redundant. This replaced the Phase 2 single-column
+`project_id` index rather than adding alongside it. No further composite indexes were added —
+`GET /tasks` (the global listing) necessarily spans multiple projects via a join to
+`projects.owner_id`, so no single index on `tasks` can pre-sort that; the per-column filter
+indexes plus a normal sort on the (paginated, so small) result are sufficient at this scale.
 
 **Enums enforced at the database level:** `Task.status` (`todo` / `in_progress` / `done`) and
 `Notification.type` (`task_overdue` / `task_reassigned`, extensible later via
@@ -216,6 +228,101 @@ other users' project IDs one status code at a time. `404` reveals nothing about 
 resource exists. Every project route (`GET`/`PATCH`/`DELETE` `/projects/{id}`) goes through this
 one function, so the policy can't drift between endpoints.
 
+**Task authorization reuses this exact model rather than inventing a second one.** A task's
+authorization is entirely derived from its project's ownership:
+
+- `app/services/task_service.py::get_task_for_owner` is `get_owned_project`'s counterpart for
+  tasks — a single query that `JOIN`s `tasks` to `projects` and filters on
+  `Project.owner_id == owner_id`, so a task that doesn't exist and a task belonging to a project
+  the caller doesn't own are both a `404`, for the same enumeration-prevention reason as projects.
+- `list_tasks` (backing both `GET /tasks` and `GET /projects/{id}/tasks`) applies
+  `Project.owner_id == owner_id` as an unconditional `WHERE` clause, ANDed in before any of the
+  optional status/assignee/due-date filters — so authorization can never be weakened or bypassed
+  by which filters happen to be supplied (see "Task query design" below).
+- **Explicit assumption, stated by the assignment brief for this phase: being the *assignee* of a
+  task does not grant any authorization over it.** Only the project *owner* can create, view,
+  update, or delete tasks in that project — an assignee who isn't also the owner gets the same
+  `404` as any other non-owner on `GET`/`PATCH`/`DELETE /tasks/{id}`, and their assigned tasks in
+  someone else's project never appear in their own `GET /tasks`. Covered explicitly by
+  `test_being_assignee_does_not_grant_task_access` in `tests/test_tasks.py`. This mirrors Phase
+  2's "no project collaborators" assumption — there's still only one authority per project, its
+  owner.
+
+## Task query design
+
+`task_service.list_tasks` is the single query builder behind both `GET /tasks` and
+`GET /projects/{id}/tasks` — the project-scoped route just adds one more `AND project_id = :id`
+to the same conditions list, so there's exactly one place that knows how to filter/authorize/sort
+tasks. The query is built as one SQLAlchemy statement — authorization, filters, ordering, and
+pagination (`LIMIT`/`OFFSET`) are all expressed in SQL and executed by Postgres; nothing is
+fetched into Python and then filtered, sorted, or paginated in application code. The total count
+for pagination metadata is likewise a separate `SELECT count(*)` over the same filtered/joined
+subquery, not `len()` on a fetched list.
+
+Verified with `EXPLAIN` against real data that both query shapes use the intended indexes: the
+global listing does an index scan on `ix_projects_owner_id` joined (nested loop) against
+`ix_tasks_project_id_created_at`; the project-scoped listing does a backward index scan
+directly on `ix_tasks_project_id_created_at` for the `project_id` filter and `created_at`
+ordering, joined against `ix_projects_owner_id` for the ownership check — in neither case does
+Postgres fall back to a sequential scan of `tasks`.
+
+This also happens to be exactly the seam Phase 4 needs: a future cache lookup can wrap
+`list_tasks`/the route handler without touching how the query itself is built.
+
+## Task filtering and pagination
+
+`GET /tasks` and `GET /projects/{id}/tasks` share the same query parameters (the latter is
+additionally scoped to one project via the URL path, not a query parameter):
+
+| Parameter | Type | Notes |
+|---|---|---|
+| `status` | `todo` \| `in_progress` \| `done` | exact match |
+| `assignee_id` | UUID | exact match |
+| `due_date_from` / `due_date_to` | timezone-aware ISO 8601 datetime | inclusive range (`due_date >= from`, `due_date <= to`); `from > to` is rejected with `422` |
+| `page` | int, default `1`, minimum `1` | `422` if `< 1` |
+| `page_size` | int, default `20`, minimum `1`, **maximum `100`** | `422` if `< 1` or `> 100`; the cap exists so a client can't force an unbounded-size query |
+
+All supplied filters are ANDed together (e.g. `?status=todo&assignee_id=...` returns only tasks
+matching both). Filter parsing/validation happens in the `get_task_filters` dependency in
+`app/api/routes/tasks.py`, shared by both listing routes.
+
+**Response shape:**
+
+```json
+{
+  "items": [ /* TaskRead objects */ ],
+  "page": 1,
+  "page_size": 20,
+  "total": 42,
+  "pages": 3
+}
+```
+
+`pages = ceil(total / page_size)` (`0` when `total` is `0`).
+
+**Ordering:** `created_at DESC, id DESC`. `created_at` alone isn't guaranteed unique (two tasks
+can be created within the same timestamp), so `id` is added as a stable tiebreaker — without it,
+rows sharing a `created_at` could be ordered differently between two pages of the same query,
+producing duplicates or gaps. This has no relation to `id` being a UUID (UUIDs aren't
+chronological) — it's purely a deterministic tiebreak, not a second sort key with real-world
+meaning. Verified by `test_pagination_has_no_duplicates_or_gaps_across_pages`.
+
+## Date/time handling
+
+The API is UTC/timezone-aware end to end:
+
+- `Task.due_date` is stored as `TIMESTAMP WITH TIME ZONE` in Postgres.
+- `due_date` on create/update, and `due_date_from`/`due_date_to` on the listing filters, are all
+  **required to carry a timezone offset** — a naive datetime (e.g. `"2026-08-25T18:00:00"` with no
+  `Z`/offset) is rejected with `422` rather than silently assumed to be UTC or the server's local
+  time. Enforced by a Pydantic `field_validator` on `TaskCreate`/`TaskUpdate.due_date`, and by an
+  explicit check in `get_task_filters` for the two range parameters (query parameters aren't
+  covered by a request-body schema, so this can't be a `field_validator`).
+- `due_date_from > due_date_to` is rejected with `422` before any query is built, rather than
+  silently executing a range that can never match anything.
+- Overdue detection (comparing `due_date` against "now") is explicitly **not** implemented yet —
+  that's the background-notification phase's job.
+
 ## API endpoints
 
 | Method | Path | Auth required | Notes |
@@ -230,6 +337,12 @@ one function, so the policy can't drift between endpoints.
 | GET | `/projects/{id}` | yes | `404` if not found/not owned |
 | PATCH | `/projects/{id}` | yes | partial update, `404` if not found/not owned |
 | DELETE | `/projects/{id}` | yes | `204`, `404` if not found/not owned |
+| POST | `/projects/{id}/tasks` | yes | create; `404` if project not found/not owned; `422` on invalid status/assignee/due_date |
+| GET | `/projects/{id}/tasks` | yes | list that project's tasks; supports the same filters/pagination as `GET /tasks` |
+| GET | `/tasks` | yes | list caller's tasks across all owned projects; filterable, paginated |
+| GET | `/tasks/{id}` | yes | `404` if not found/not owned (via project) |
+| PATCH | `/tasks/{id}` | yes | partial update, `404` if not found/not owned, `422` on invalid assignee |
+| DELETE | `/tasks/{id}` | yes | `204`, `404` if not found/not owned |
 
 Interactive docs (request/response schemas, auth requirement, status codes) are at `/docs`,
 generated directly from the FastAPI routes and Pydantic schemas — nothing here is hand-maintained
@@ -241,12 +354,14 @@ separately from the code.
 alembic upgrade head
 ```
 
-Phase 2 adds one migration on top of Phase 1's empty one, creating `users`, `projects`, `tasks`,
-`notifications` with their constraints and indexes. Verified against a clean database (fresh
-volume) and round-tripped with `alembic downgrade -1` then `alembic upgrade head` again — the
-downgrade explicitly drops the two Postgres `ENUM` types it creates (`task_status`,
-`notification_type`), since dropping a table does not drop the enum type backing its column, and
-autogenerate doesn't add that automatically.
+Three migrations: Phase 1's empty one, Phase 2's `users`/`projects`/`tasks`/`notifications`
+tables, and Phase 3's index change (drops the single-column `ix_tasks_project_id`, adds the
+composite `ix_tasks_project_id_created_at` — see "Database schema" above). Each has been verified
+against a clean database (fresh volume, `alembic upgrade head` from nothing) and round-tripped
+with `alembic downgrade -1` then `alembic upgrade head` again. The Phase 2 migration's downgrade
+explicitly drops the two Postgres `ENUM` types it creates (`task_status`, `notification_type`),
+since dropping a table does not drop the enum type backing its column and autogenerate doesn't add
+that automatically; the Phase 3 migration is a plain index swap with a symmetric downgrade.
 
 ## Running tests
 
@@ -276,6 +391,17 @@ case-insensitive duplicate, email normalization), login (success, wrong password
 authorization boundary specifically — two users, one creates a project, the other is denied
 `GET`/`PATCH`/`DELETE` on it (`404`) while the owner retains full access. Plus model-level tests
 for cascade/`SET NULL` deletion behavior and the `UNIQUE`/enum constraints.
+
+Phase 3 adds (`tests/test_tasks.py`, `tests/test_task_filtering.py`, `tests/test_pagination.py`):
+task CRUD happy paths and validation (invalid project/assignee/status, naive due dates), the
+project-ownership authorization boundary for every task route including the explicit
+"assignee-but-not-owner is still denied" case, `GET /tasks` filtering (status, assignee, due-date
+range, all pairwise/triple combinations, each ANDed correctly), that filtered/unfiltered
+`GET /tasks` never leaks another user's tasks (including when a filter — like a shared
+`assignee_id` — could otherwise conflate two users' tasks), and pagination (default/custom
+page/page_size, the `page_size` boundary at 100 and rejection above it, invalid `page`/`page_size`,
+an empty page past the last one, `total`/`pages` correctness, and a full-scan-across-pages check
+that every created task appears exactly once with no duplicates or gaps).
 
 ## Running linting
 
@@ -332,8 +458,29 @@ Phase 2:
   "Environment variables"); the documented defaults still match the assignment's expected
   `localhost:8000` etc., and container-to-container networking is untouched.
 
-## What's next (Phase 3+)
+Phase 3:
 
-Task CRUD with search/filtering/pagination (the indexes above are already in place for it),
-Redis-backed `/tasks` caching with invalidation on write, Celery-based notification generation
-(overdue tasks, reassignment) as background jobs, `/metrics`, CI pipeline, and deployment.
+- **Being a task's assignee grants no authorization** — see "Authorization" above. This was an
+  explicit instruction for this phase, not an inference; flagged here because it's the kind of
+  thing a product decision could later reverse (e.g. "assignees can mark their own tasks done").
+- **`assignee_id` accepts any registered user, not just project members** — consistent with
+  Phase 2's "no project collaborators" model. There's no concept of project membership to
+  restrict against; anyone with an account can be assigned to any task the project owner creates.
+- **Invalid `assignee_id` on create/update returns `422`**, not `404` or `400` — treated as a
+  semantically-invalid request body (a reference to a resource that doesn't exist), consistent
+  with how FastAPI/Pydantic already surface body-validation failures as `422`.
+- **No composite index for the global `GET /tasks` listing** — see "Indexing decisions" above;
+  it would require denormalizing `owner_id` onto `tasks` (duplicating data the `projects` table
+  already owns) for a benefit that doesn't exist at this scale. Revisit if `/tasks` response times
+  become a real concern with many projects/tasks per user.
+- **Offset-based pagination (`page`/`page_size`), not cursor-based** — simpler to implement and
+  reason about, and sufficient for the assignment's stated requirement. Cursor-based pagination
+  would scale better for very deep pages but adds complexity (opaque cursor encoding, no more
+  "jump to page N") not asked for here.
+
+## What's next (Phase 4+)
+
+Redis-backed `/tasks` caching with invalidation on write (Phase 3 deliberately isolated the query
+logic in `task_service.list_tasks` so a cache lookup can wrap it without rewriting the endpoint),
+Celery-based notification generation (overdue tasks, reassignment) as background jobs, `/metrics`,
+CI pipeline, and deployment.
