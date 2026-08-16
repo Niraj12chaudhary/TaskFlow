@@ -4,9 +4,11 @@ import pytest
 import redis as redis_lib
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event, text
+from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Session, sessionmaker
 
 import app.cache.redis as redis_cache
+import app.db.session as db_session_module
 
 # Import models so they're registered on Base.metadata before create_all.
 import app.models  # noqa: F401
@@ -14,6 +16,7 @@ from app.core.config import get_settings
 from app.db.base import Base
 from app.db.session import get_db
 from app.main import app
+from app.workers.celery_app import celery_app
 
 
 def _test_database_url() -> str:
@@ -113,9 +116,61 @@ def redis_client(monkeypatch: pytest.MonkeyPatch) -> Generator[redis_lib.Redis, 
         test_client.close()
 
 
+def _nested_session_factory(connection: Connection):
+    """Returns a zero-arg callable that builds a new Session bound to
+    `connection`, each wrapped in its own SAVEPOINT (same principle as
+    db_session above, applied per-call): a commit() inside that session
+    only releases its own SAVEPOINT, never connection's outer transaction,
+    so multiple independently-committing sessions can safely share one
+    connection/transaction for the scope of a test.
+    """
+
+    def factory() -> Session:
+        session = Session(bind=connection, autoflush=False, autocommit=False, future=True)
+        session.begin_nested()
+
+        @event.listens_for(session, "after_transaction_end")
+        def _restart_savepoint(sess: Session, trans: object) -> None:
+            if not connection.in_nested_transaction():
+                connection.begin_nested()
+
+        return session
+
+    return factory
+
+
+@pytest.fixture
+def celery_eager(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> Generator[None, None, None]:
+    """Makes Celery tasks run synchronously in-process (`.delay()` executes
+    immediately instead of publishing to the broker -- Celery's standard
+    "eager" test mode), and points app/db/session.py's session_scope() (what
+    every Celery task in this codebase uses -- see app/workers/tasks.py) at
+    the SAME connection/transaction as db_session, via a fresh
+    SAVEPOINT-wrapped session per call (see _nested_session_factory above).
+
+    This lets a test drive the real HTTP API (e.g. PATCH /tasks/{id}) and
+    observe what the Celery task it triggers actually wrote to the database
+    -- a genuine integration test of route -> queue -> task -> DB -- without
+    a running worker process or a real broker, and with everything still
+    rolled back cleanly at test end via db_session's own teardown.
+    """
+    celery_app.conf.task_always_eager = True
+    celery_app.conf.task_eager_propagates = True
+    monkeypatch.setattr(
+        db_session_module, "SessionLocal", _nested_session_factory(db_session.connection())
+    )
+    try:
+        yield
+    finally:
+        celery_app.conf.task_always_eager = False
+        celery_app.conf.task_eager_propagates = False
+
+
 @pytest.fixture
 def client(
-    db_session: Session, redis_client: redis_lib.Redis
+    db_session: Session, redis_client: redis_lib.Redis, celery_eager: None
 ) -> Generator[TestClient, None, None]:
     def override_get_db() -> Generator[Session, None, None]:
         yield db_session
