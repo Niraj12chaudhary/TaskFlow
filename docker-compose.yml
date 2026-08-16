@@ -8,6 +8,52 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-taskflow}:${POSTGRES_PASSWORD:-taskflow}@postgres:5432/${POSTGRES_DB:-taskflow}
       REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/1
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./app:/app/app
+      - ./alembic:/app/alembic
+
+  # Processes notification jobs queued by the API (task reassignment) and by
+  # celery-beat (the overdue scan below). Same image/Dockerfile as `api`,
+  # just a different command -- it's a producer/consumer pair on the same
+  # Redis broker, not a separate deployment.
+  celery-worker:
+    build: .
+    command: celery -A app.workers.celery_app worker --loglevel=INFO
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-taskflow}:${POSTGRES_PASSWORD:-taskflow}@postgres:5432/${POSTGRES_DB:-taskflow}
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/1
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./app:/app/app
+      - ./alembic:/app/alembic
+
+  # Triggers the overdue-task scan on a schedule (see
+  # celery_app.conf.beat_schedule); it only enqueues jobs, celery-worker
+  # actually runs them -- a stopped/restarted beat can't create duplicate
+  # notifications, since the database's UNIQUE constraint on
+  # Notification.event_key is what guarantees idempotency, not beat itself.
+  celery-beat:
+    build: .
+    command: celery -A app.workers.celery_app beat --loglevel=INFO
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-taskflow}:${POSTGRES_PASSWORD:-taskflow}@postgres:5432/${POSTGRES_DB:-taskflow}
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/1
     depends_on:
       postgres:
         condition: service_healthy
