@@ -20,6 +20,14 @@ COPY alembic.ini ./
 
 RUN pip install --no-cache-dir .
 
+# Runs as a non-root user -- api/celery-worker/celery-beat (all built from
+# this same image, see docker-compose.yml) only need to read their own code
+# and talk to Postgres/Redis over the network, never write to the
+# filesystem, so there's no reason for any of them to run as root.
+RUN useradd --create-home --uid 1000 appuser \
+    && chown -R appuser:appuser /app
+USER appuser
+
 EXPOSE 8000
 
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
