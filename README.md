@@ -3,8 +3,9 @@
 Task Management API with Notifications — a backend take-home assignment implemented
 incrementally, phase by phase. This README reflects **Phase 1 (project foundation)**,
 **Phase 2 (domain models, authentication, project CRUD/authorization)**, **Phase 3
-(task CRUD, task authorization, filtering, and pagination)**, and **Phase 4
-(Redis-backed caching for `GET /tasks`)**.
+(task CRUD, task authorization, filtering, and pagination)**, **Phase 4 (Redis-backed
+caching for `GET /tasks`)**, and **Phase 5 (Celery background jobs: reassignment and
+overdue-task notifications)**.
 
 ## Phase status
 
@@ -18,8 +19,11 @@ incrementally, phase by phase. This README reflects **Phase 1 (project foundatio
 - **Phase 4 — done.** Cache-aside Redis caching for `GET /tasks` only: user-scoped, deterministic
   cache keys, finite TTL, explicit invalidation on every task mutation, and graceful fallback to
   PostgreSQL if Redis is unavailable.
-- **Not yet implemented:** Celery notification jobs, `/metrics`, CI pipeline, deployment. See
-  "What's next" at the bottom.
+- **Phase 5 — done.** Celery worker + Beat scheduler for background notification generation:
+  task-reassignment notifications queued from the API, overdue-task notifications on a schedule.
+  Database-enforced idempotency (a UNIQUE constraint, not an application-level check) so retries,
+  worker restarts, and repeated scheduler runs can never create duplicates.
+- **Not yet implemented:** `/metrics`, CI pipeline, deployment. See "What's next" at the bottom.
 
 ## Architecture overview
 
@@ -40,11 +44,13 @@ app/
 │   ├── config.py          # Pydantic Settings
 │   ├── logging.py
 │   └── security.py        # password hashing, JWT issue/verify
-├── db/                   # Engine, session factory, declarative base
+├── db/                   # Engine, session factory, declarative base, session_scope() for Celery
 ├── models/                # SQLAlchemy ORM models (User, Project, Task, Notification)
 ├── schemas/                # Pydantic request/response schemas
-├── services/                # Business logic, kept out of route handlers
-└── workers/                  # Background job definitions (Celery, added in a later phase)
+├── services/                # Business logic, kept out of route handlers/Celery tasks
+└── workers/
+    ├── celery_app.py          # Celery app instance, broker config, Beat schedule
+    └── tasks.py                 # Thin Celery task entrypoints (call services/notification_service.py)
 ```
 
 Routes stay thin: they authenticate (via `Depends(get_current_user)`), then delegate to
@@ -104,9 +110,20 @@ uvicorn app.main:app --reload
 - API: http://localhost:8000
 - Interactive docs: http://localhost:8000/docs
 
+To also process background notification jobs, run the worker and (optionally) the scheduler in
+separate terminals — commands actually run and verified during development:
+
+```bash
+celery -A app.workers.celery_app worker --loglevel=INFO
+celery -A app.workers.celery_app beat --loglevel=INFO
+```
+
+`worker` alone is enough to process reassignment notifications (queued by the API); `beat` is
+additionally needed for the scheduled overdue scan.
+
 ## Docker setup
 
-Brings up the API, PostgreSQL, and Redis together:
+Brings up the full stack together: API, PostgreSQL, Redis, the Celery worker, and Celery Beat.
 
 ```bash
 cp .env.example .env
@@ -116,9 +133,11 @@ docker compose up --build
 - API: http://localhost:8000
 - Docs: http://localhost:8000/docs
 
-Inside the Compose network, the API reaches PostgreSQL and Redis via the service names
-`postgres` and `redis` (not `localhost`) — see `docker-compose.yml`'s `DATABASE_URL`/`REDIS_URL`
-overrides for the `api` service.
+Inside the Compose network, every service reaches PostgreSQL and Redis via the service names
+`postgres` and `redis` (never `localhost`) — see `docker-compose.yml`'s `DATABASE_URL`/
+`REDIS_URL`/`CELERY_BROKER_URL` overrides, identical across `api`, `celery-worker`, and
+`celery-beat` (same image, same env, different `command:`). `celery-worker` and `celery-beat`
+have no exposed ports — they aren't HTTP servers.
 
 ## Environment variables
 
@@ -130,6 +149,8 @@ See `.env.example` for the full list with placeholder values. Highlights:
 | `DATABASE_URL` | SQLAlchemy connection string (psycopg v3 driver) |
 | `REDIS_URL` | Redis connection string |
 | `TASK_LIST_CACHE_TTL_SECONDS` | TTL (seconds) for cached `GET /tasks` responses; default `60` (see "Caching architecture") |
+| `CELERY_BROKER_URL` | Redis broker for Celery; same server as `REDIS_URL`, logical DB 1 instead of 0 (see "Background jobs") |
+| `CELERY_OVERDUE_SCAN_INTERVAL_SECONDS` | How often celery-beat runs the overdue scan; default `60` |
 | `JWT_SECRET_KEY` / `JWT_ALGORITHM` / `JWT_ACCESS_TOKEN_EXPIRE_MINUTES` | JWT signing config used by `core/security.py` |
 | `API_HOST_PORT` / `POSTGRES_HOST_PORT` / `REDIS_HOST_PORT` | Host-side port overrides for `docker compose` (default 8000/5432/6379); container-to-container traffic always uses the service names/internal ports and is unaffected |
 
@@ -149,8 +170,8 @@ password_hash    description           title                  user_id (fk→user
 created_at       owner_id (fk→users,   description             task_id (fk→tasks, CASCADE)
 updated_at         CASCADE)            status (enum, indexed)  type (enum)
                  created_at            assignee_id (fk→users,  message
-                 updated_at              SET NULL, indexed)    created_at (indexed)
-                                       due_date (indexed)
+                 updated_at              SET NULL, indexed)    event_key (unique)
+                                       due_date (indexed)      created_at (indexed)
                                        created_at / updated_at
 ```
 
@@ -190,6 +211,11 @@ indexes plus a normal sort on the (paginated, so small) result are sufficient at
 `Notification.type` (`task_overdue` / `task_reassigned`, extensible later via
 `ALTER TYPE ... ADD VALUE`) are native Postgres `ENUM` types, not just application-level
 validation — an invalid value is rejected by Postgres itself.
+
+**`Notification.event_key`** (`String(255)`, `UNIQUE`, added in Phase 5) is what actually
+prevents duplicate notifications under Celery's at-least-once delivery — see "Background jobs" →
+"Idempotency strategy" for the full design and why a `UNIQUE` constraint, not an
+application-level check, is the only safe mechanism under real concurrency.
 
 ## Authentication
 
@@ -529,6 +555,192 @@ built-in DB-index feature instead of a second server. A real Redis must be reach
 the failure deterministic and instant instead of depending on OS-specific connection-refused/
 timeout behavior.
 
+## Background jobs
+
+Notification generation happens in Celery workers, never synchronously inside an HTTP request.
+Two kinds of jobs:
+
+```
+Task reassignment (event-driven)          Overdue detection (scheduled)
+────────────────────────────────          ──────────────────────────────
+PATCH /tasks/{id}                         Celery Beat, every 60s (default)
+  DB UPDATE + commit                            │
+  │ (only if that succeeded)                    ▼
+  ▼                                       scan_overdue_tasks task
+queue send_reassignment_notification            │
+  │                                              ▼
+  ▼                                       SELECT tasks WHERE due_date < now()
+Celery broker (Redis, DB 1)                        AND status != 'done'
+  │                                              │
+  ▼                                              ▼
+Celery worker                             for each: create_overdue_notification
+  │                                              │
+  ▼                                              ▼
+notification_service.create_reassignment_    Notification row (or a no-op if one
+  notification -> Notification row              already exists for this event)
+```
+
+### Why Celery, and why Redis as the broker
+
+Celery is the standard, well-supported choice for background job processing in a Python/FastAPI
+stack, and the assignment's own architecture diagram names it directly. Redis is already running
+in this stack for caching (Phase 4) — reusing it as the broker means no second piece of
+infrastructure to run, deploy, or reason about. It's still one Redis **server**, not a shared
+Redis **workload**: the broker uses logical DB 1 (`CELERY_BROKER_URL`), the cache uses DB 0
+(`REDIS_URL`), so flushing one can't touch the other, and `docker-compose.yml`'s `redis` service
+is the only Redis container either depends on.
+
+No Celery result backend is configured (`result_backend = None`, `task_ignore_result = True`).
+These are fire-and-forget processing jobs — nothing in the system ever reads a task's return
+value — so paying to store one in Redis would be pure waste.
+
+### Worker architecture
+
+`app/workers/celery_app.py` builds the `Celery` app (broker URL, Beat schedule, the config above)
+and nothing else. `app/workers/tasks.py` holds the two `@celery_app.task`-decorated entrypoints,
+kept deliberately thin: each opens a session (`app/db/session.py::session_scope()`), delegates the
+actual logic to `app/services/notification_service.py`, and handles retry/logging around it. All
+of the actual business logic — event-identity construction, the overdue query, the
+idempotent-insert pattern — lives in `notification_service.py`, following the same
+route-thin/service-does-the-work convention as the rest of the codebase (`task_service.py`,
+`project_service.py`).
+
+**Database sessions in Celery tasks are never request-scoped sessions** — there is no request. Each
+task creates its own via `session_scope()`, a context manager (not `get_db()`, which is FastAPI's
+request-lifecycle-specific dependency) that guarantees rollback-on-exception and always-close,
+mirroring `get_db()`'s guarantees without depending on FastAPI at all.
+
+### Task-reassignment notification flow
+
+Detected in the `PATCH /tasks/{id}` route (`app/api/routes/tasks.py::update_task`), not in
+`task_service.update_task` itself — the service function stays a plain DB operation with no
+knowledge of notifications, exactly like it stayed free of cache-invalidation logic in Phase 4.
+The route:
+
+1. Captures `old_assignee_id = task.assignee_id` **before** calling `task_service.update_task`
+   (which mutates the same ORM object in place).
+2. Calls `task_service.update_task`, which commits the change.
+3. Invalidates the task-list cache (unchanged Phase 4 behavior).
+4. Compares `updated.assignee_id` (the new value) against `old_assignee_id`. A notification is
+   queued **only** when both are true: the value actually changed, and the new value isn't `None`.
+   This one comparison is sufficient to correctly reject every case the assignment calls out:
+   PATCHing an unrelated field never touches `assignee_id`, so it stays equal to `old_assignee_id`
+   (no notification); re-supplying the same assignee is likewise equal (no notification); clearing
+   the assignee makes the new value `None` (no notification, no recipient to notify); creating a
+   task with an initial assignee never goes through this route at all (no notification).
+5. Only after all of the above succeeds does it call
+   `app/workers/tasks.py::queue_reassignment_notification`, which mints a fresh `event_id`
+   (`uuid.uuid4()`) and calls `.delay()`.
+
+The recipient is always the **new** assignee — never the project owner, never the old assignee.
+
+### Overdue-task notification flow
+
+`celery_app.conf.beat_schedule` runs `scan_overdue_tasks` every
+`CELERY_OVERDUE_SCAN_INTERVAL_SECONDS` (default 60). The task calls
+`notification_service.find_overdue_tasks`, whose entire filter is one SQL `WHERE` clause —
+`due_date < now() AND status != 'done'` — evaluated by Postgres, not a full table scan filtered in
+Python; `now()` is `datetime.now(UTC)`, a timezone-aware comparison against `due_date`'s
+`TIMESTAMPTZ` column, never a naive local time. For each matching task it calls
+`create_overdue_notification`. **Recipient:** the task's assignee if one exists; if the task is
+unassigned, the project owner (the only party in this data model who's ever responsible for an
+unassigned task) — an explicit design decision, not left unhandled.
+
+Both jobs are safe under **at-least-once** delivery — Celery's actual guarantee, not
+exactly-once — and Beat firing an overlapping run before a previous one finishes: see
+"Idempotency strategy" below for why repeated/concurrent execution can't produce duplicates.
+
+### Idempotency strategy
+
+`Notification.event_key` (added this phase, `String(255)`, `UNIQUE`) is the actual idempotency
+guarantee. `notification_service._create_if_new` does not do a `SELECT` first — it directly
+attempts the `INSERT` and catches the resulting `IntegrityError`, because a
+"`SELECT`-then-`INSERT`-if-none" pattern is not race-safe: two workers can both pass the `SELECT`
+before either has `INSERT`ed. Only a database-level constraint is safe under real concurrency —
+verified directly by `test_concurrent_duplicate_notification_prevented_by_db_constraint`, which
+races five real threads (each its own connection/transaction, no in-process locking) attempting to
+insert the identical `event_key` and asserts exactly one succeeds.
+
+**Event key formats:**
+
+```
+reassignment:<task_id>:<new_assignee_id>:<event_id>
+overdue:<task_id>:<due_date_iso>
+```
+
+- **Reassignment** — `event_id` is a fresh UUID minted once, at the moment the route detects the
+  change (step 5 above), then threaded through to the Celery task as an argument. If Celery
+  redelivers or retries *that specific job* (broker hiccup, worker crash before ack), the retry
+  carries the same `event_id`, so it produces the same `event_key` and the duplicate `INSERT` is
+  rejected. A **separate, later** reassignment — even back to the same user — mints its own new
+  `event_id` and is correctly free to notify again, because it's a genuinely different event.
+- **Overdue** — keyed on the task's `due_date` value itself, not just `task_id`. `due_date` is the
+  natural identity of "which overdue event is this": repeated scheduler runs while `due_date` is
+  unchanged always compute the same `event_key` (idempotent); if `due_date` changes and the task
+  becomes overdue again under the *new* value, that's a different `event_key` and a legitimate new
+  notification is created (see `test_due_date_change_to_new_overdue_value_creates_a_new_notification`).
+  **Documented limitation:** if `due_date` is later changed back to a value the task was overdue
+  under before, that's treated as the same historical event and does not re-notify
+  (`test_due_date_reverted_to_a_prior_overdue_value_is_treated_as_the_same_event`) — a deliberately
+  simple design (the task's *current* `due_date` is the whole identity) rather than a full
+  due-date change-history/version counter, which the assignment's scope doesn't call for.
+
+Two things notifications deliberately never do, both because they represent events that already
+happened: completing a task after it already generated an overdue notification does not delete
+that notification; and there's no endpoint or job that mass-invalidates/clears notifications.
+
+### Retry and failure handling
+
+Both Celery tasks retry only on `sqlalchemy.exc.OperationalError` (the transient case — a DB
+connection blip) — bounded to 3 attempts with a 10-second backoff, logged as a `WARNING` on each
+retry attempt so exhaustion is observable in worker logs. Every other outcome is a normal, **non**-
+retried result: a task that no longer exists (deleted before the job ran) or a duplicate event both
+resolve inside `notification_service` without raising, since they aren't failures. An unexpected
+exception of any other type is left to propagate and fail the task outright (visible in Celery's
+own logging) rather than being silently retried forever — a real bug shouldn't get infinite,
+quiet retries.
+
+**Queueing itself can fail** (broker unreachable) — `queue_reassignment_notification` catches
+that broadly and logs a warning rather than raising, because by the time it's called, the task
+mutation has already committed successfully; failing the HTTP response at that point would
+incorrectly tell the caller their PATCH failed when it didn't. The tradeoff is explicit: if
+queueing fails, that one reassignment's notification is simply never generated (there's no outbox
+table or later replay mechanism) — considered acceptable for this assignment's scope. A production
+system that needed a stronger guarantee here would likely add a transactional outbox (write the
+"pending notification" row in the same DB transaction as the task mutation, have a separate
+process publish outbox rows to Celery, mark them published) — deliberately not built for this
+phase, since the assignment asks to keep scope appropriate and reserve it for "if justified."
+
+### Interaction with Redis caching (Phase 4)
+
+Unrelated concerns, wired together only at the route: `update_task` still invalidates the task-list
+cache exactly as it did before this phase, and reassignment-notification queuing is purely an
+*additional* step after that, never a replacement for it. Task mutations themselves are still
+fully synchronous (`task_service.update_task` runs in the request, as before) — only the
+*notification* work moves to Celery, never the mutation.
+`test_redis_cache_still_invalidated_after_reassignment_mutation` is a direct regression test for
+this.
+
+### Testing without a running worker or broker
+
+Most notification tests call `app/services/notification_service.py` functions directly against the
+test's transaction-scoped `db_session` — exactly the "test business behavior independently from the
+worker process" the assignment asks for, and the fastest/most precise way to verify idempotency,
+recipient selection, and the overdue query's filtering.
+
+A smaller number of tests exercise the real, wired-together path — an HTTP `PATCH` that triggers a
+Celery `.delay()` call that runs the actual task function — using Celery's standard **eager** test
+mode (`task_always_eager = True`), enabled by the `celery_eager` fixture in `tests/conftest.py`.
+The one non-obvious piece: `app/db/session.py::session_scope()` (what every Celery task uses) is
+pointed, for the duration of the test, at a session bound to the **same** underlying connection as
+`db_session`, wrapped in its own `SAVEPOINT` — the same principle `db_session` already uses for
+itself, applied per-call so a Celery task's own `commit()` can't escape the test's outer
+transaction. This lets a test drive the real API and assert on what the Celery task actually wrote,
+with everything still rolled back cleanly at test end, and without a real broker or worker process.
+True end-to-end validation (an actual `celery worker` and `celery beat` process, a real Redis
+broker) was run manually against the full Docker Compose stack — see "Running locally" below for
+the commands used.
+
 ## API endpoints
 
 | Method | Path | Auth required | Notes |
@@ -560,14 +772,18 @@ separately from the code.
 alembic upgrade head
 ```
 
-Three migrations: Phase 1's empty one, Phase 2's `users`/`projects`/`tasks`/`notifications`
-tables, and Phase 3's index change (drops the single-column `ix_tasks_project_id`, adds the
-composite `ix_tasks_project_id_created_at` — see "Database schema" above). Each has been verified
-against a clean database (fresh volume, `alembic upgrade head` from nothing) and round-tripped
-with `alembic downgrade -1` then `alembic upgrade head` again. The Phase 2 migration's downgrade
+Four migrations: Phase 1's empty one, Phase 2's `users`/`projects`/`tasks`/`notifications` tables,
+Phase 3's index change (drops the single-column `ix_tasks_project_id`, adds the composite
+`ix_tasks_project_id_created_at` — see "Database schema" above), and Phase 5's
+`notifications.event_key` column + `UNIQUE` constraint. Each has been verified against a clean
+database (fresh volume, `alembic upgrade head` from nothing) and round-tripped with
+`alembic downgrade -1` then `alembic upgrade head` again. The Phase 2 migration's downgrade
 explicitly drops the two Postgres `ENUM` types it creates (`task_status`, `notification_type`),
 since dropping a table does not drop the enum type backing its column and autogenerate doesn't add
-that automatically; the Phase 3 migration is a plain index swap with a symmetric downgrade.
+that automatically; Phase 3's is a plain index swap with a symmetric downgrade. Phase 5's
+`create_unique_constraint`/`drop_constraint` pair needed an explicit constraint name
+(`uq_notifications_event_key`) — autogenerate emitted `None` for both, which builds fine going
+forward but makes `downgrade()` fail (`DROP CONSTRAINT` requires an actual name).
 
 ## Running tests
 
@@ -620,6 +836,25 @@ exists"), cross-user isolation, invalidation on create/status-update/assignee-up
 due-date-update/delete (the status-update case is the assignment's stale-read scenario
 verbatim), Redis-outage fallback for both reads and writes, and that a cached entry's TTL is
 finite and matches configuration.
+
+Phase 5 adds (`tests/test_notifications.py`, 19 tests): reassignment detection (creates a
+notification only on an actual assignee change to a real user; not on an unrelated field update,
+a same-assignee PATCH, initial task creation, or clearing the assignee), correct recipient
+(new assignee, never the owner or old assignee), reassignment idempotency at the service level
+(calling `create_reassignment_notification` twice with the same `event_id` yields one row),
+overdue detection (`todo`/`in_progress` + past `due_date` → notified; `done` → ignored; future
+`due_date` → ignored), overdue idempotency across repeated scans, multiple overdue tasks each
+getting their own notification, a completed task's historical overdue notification surviving
+(not deleted), a `due_date` change producing a legitimate second notification versus reverting to
+a prior value not re-notifying, the unassigned-task-notifies-owner fallback, one true
+Celery-eager-mode integration test of `scan_overdue_tasks` itself, a Redis-cache-invalidation
+regression check, and — the concurrency guarantee — five real threads on independent
+connections racing to insert the same `event_key`, asserting the database allows exactly one to
+succeed (see "Background jobs" → "Idempotency strategy").
+
+Testing Celery without a running worker/broker uses Celery's **eager** mode plus a
+transaction-sharing session factory — see "Background jobs" → "Testing without a running worker
+or broker" above for exactly how and why.
 
 ## Running linting
 
@@ -721,7 +956,38 @@ Phase 4:
   staleness is) would inform tuning this in a real deployment. It's configuration
   (`TASK_LIST_CACHE_TTL_SECONDS`) specifically so it can be tuned without a code change.
 
-## What's next (Phase 5+)
+Phase 5:
 
-Celery-based notification generation (overdue tasks, reassignment) as background jobs, `/metrics`,
-CI pipeline, and deployment.
+- **Overdue-notification recipient falls back to the project owner when a task is unassigned.**
+  Not explicitly specified by the assignment; the alternative (silently generating no notification
+  for an overdue, unassigned task) seemed like the worse default, since the owner is the only
+  party in this data model who's ever accountable for it. Easy to change if a different fallback
+  (or none at all) is actually wanted.
+- **Reassignment doesn't notify the *old* assignee, and unassigning a task notifies no one.** Both
+  explicit instructions/reasonable readings of this phase's scope, not oversights.
+- **Overdue-event identity is keyed on the current `due_date` value alone, not a change-history/
+  version counter.** Simple and correct for "does this due_date currently represent an event we've
+  already notified about," with one accepted limitation: reverting `due_date` to an exact value it
+  held before is indistinguishable from the original event and won't re-notify. A full change-log
+  (or a monotonically incrementing per-task "due-date version" column) would remove that
+  limitation at the cost of real complexity this assignment's scope doesn't call for.
+- **No transactional outbox.** A queue-after-commit failure (broker unreachable at the moment a
+  reassignment happens) means that one notification is simply never generated — logged, but not
+  retried later by any separate mechanism. Explicitly evaluated and deliberately not built (see
+  "Background jobs" → "Retry and failure handling"): an outbox is the correct fix if this
+  guarantee ever needs to be stronger than "best effort, observable when it fails."
+- **No Celery result backend.** These are fire-and-forget jobs; nothing ever reads a task's
+  result, so storing one would be pure Redis memory waste.
+- **`event_key` uses a fresh UUID for reassignment idempotency, not a deterministic hash of the
+  mutation.** A UUID minted once, at detection time, and threaded through to the Celery task is
+  simpler to reason about than deriving a stable key from mutation contents, and is sufficient
+  because it only needs to be stable across *retries of the same job* (which reuse the same
+  argument), not across independent reassignments (which are supposed to be distinguishable).
+- **The Celery container processes run as root** (the default for the `python:3.11-slim` base
+  image, unchanged from `api`'s existing Dockerfile). Celery itself warns about this on startup.
+  Not addressed here — a non-root `USER` in the Dockerfile is a reasonable hardening step for a
+  real deployment, out of scope for this phase's focus on job correctness.
+
+## What's next (Phase 6+)
+
+`/metrics`, CI pipeline, and deployment.
