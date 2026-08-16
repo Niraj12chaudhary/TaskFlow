@@ -4,8 +4,9 @@ Task Management API with Notifications — a backend take-home assignment implem
 incrementally, phase by phase. This README reflects **Phase 1 (project foundation)**,
 **Phase 2 (domain models, authentication, project CRUD/authorization)**, **Phase 3
 (task CRUD, task authorization, filtering, and pagination)**, **Phase 4 (Redis-backed
-caching for `GET /tasks`)**, and **Phase 5 (Celery background jobs: reassignment and
-overdue-task notifications)**.
+caching for `GET /tasks`)**, **Phase 5 (Celery background jobs: reassignment and
+overdue-task notifications)**, and **Phase 6 (metrics, CI, deployment)** — the complete
+system as specified by the assignment.
 
 ## Phase status
 
@@ -23,7 +24,11 @@ overdue-task notifications)**.
   task-reassignment notifications queued from the API, overdue-task notifications on a schedule.
   Database-enforced idempotency (a UNIQUE constraint, not an application-level check) so retries,
   worker restarts, and repeated scheduler runs can never create duplicates.
-- **Not yet implemented:** `/metrics`, CI pipeline, deployment. See "What's next" at the bottom.
+- **Phase 6 — done.** Prometheus-format `/metrics`, a GitHub Actions CI workflow (lint + migration
+  check + full test suite against real Postgres/Redis service containers), a non-root production
+  Dockerfile, and a documented/scripted deployment path (no live URL — see "Deployment").
+- **Not yet implemented:** nothing required by the assignment. See "What's next" at the bottom for
+  what a final review pass would still look at.
 
 ## Architecture overview
 
@@ -35,7 +40,9 @@ app/
 │   └── routes/             # HTTP layer — one router module per resource area
 │       ├── auth.py           # signup / login / me
 │       ├── projects.py       # project CRUD
-│       └── tasks.py          # task CRUD, filtering, pagination, cache-aside GET /tasks
+│       ├── tasks.py          # task CRUD, filtering, pagination, cache-aside GET /tasks
+│       ├── health.py         # GET /health (liveness + DB/Redis component checks)
+│       └── metrics.py        # GET /metrics (Prometheus exposition format)
 ├── cache/
 │   ├── redis.py            # Shared Redis client + failure-safe GET/SET/SADD/DEL wrappers
 │   ├── keys.py              # Deterministic task-list cache key builder
@@ -43,7 +50,8 @@ app/
 ├── core/
 │   ├── config.py          # Pydantic Settings
 │   ├── logging.py
-│   └── security.py        # password hashing, JWT issue/verify
+│   ├── security.py        # password hashing, JWT issue/verify
+│   └── metrics.py         # Prometheus metric definitions + request-instrumentation middleware
 ├── db/                   # Engine, session factory, declarative base, session_scope() for Celery
 ├── models/                # SQLAlchemy ORM models (User, Project, Task, Notification)
 ├── schemas/                # Pydantic request/response schemas
@@ -79,12 +87,15 @@ architecture" below.
 
 - **Python 3.11**, **FastAPI** for the HTTP layer.
 - **PostgreSQL** via **SQLAlchemy 2.x** (`psycopg` v3 driver) and **Alembic** for migrations.
-- **Redis** (`redis` / redis-py) — cache-aside caching for `GET /tasks` as of Phase 4; provisioned
-  since Phase 1.
+- **Redis** (`redis` / redis-py) — cache-aside caching for `GET /tasks` as of Phase 4; also the
+  Celery broker (Phase 5); provisioned since Phase 1.
+- **Celery** + **Celery Beat** for background jobs (reassignment/overdue notifications), as of
+  Phase 5.
+- **prometheus-client** for `/metrics`, as of Phase 6.
 - **Pydantic Settings** for configuration; **email-validator** for `EmailStr` validation.
 - **Argon2** (`argon2-cffi`) for password hashing, **PyJWT** for access tokens.
 - **Pytest** + **httpx** (via `fastapi.testclient`) for tests, **Ruff** for lint.
-- **Docker** / **Docker Compose** for local infrastructure.
+- **Docker** / **Docker Compose** for local infrastructure; **GitHub Actions** for CI (Phase 6).
 
 ## Local development (without Docker)
 
@@ -139,6 +150,11 @@ Inside the Compose network, every service reaches PostgreSQL and Redis via the s
 `celery-beat` (same image, same env, different `command:`). `celery-worker` and `celery-beat`
 have no exposed ports — they aren't HTTP servers.
 
+All three (`api`, `celery-worker`, `celery-beat`) run as a non-root user (`appuser`, created in the
+`Dockerfile`) — none of them need to write to the filesystem or need root privileges to bind port
+8000 (a normal, non-privileged port), so there's no reason for the container process to run as
+root. Verified: `docker exec taskflow-api-1 whoami` → `appuser`.
+
 ## Environment variables
 
 See `.env.example` for the full list with placeholder values. Highlights:
@@ -155,6 +171,146 @@ See `.env.example` for the full list with placeholder values. Highlights:
 | `API_HOST_PORT` / `POSTGRES_HOST_PORT` / `REDIS_HOST_PORT` | Host-side port overrides for `docker compose` (default 8000/5432/6379); container-to-container traffic always uses the service names/internal ports and is unaffected |
 
 No real secrets are committed; `.env` is gitignored and `.env.example` only holds placeholders.
+
+## Deployment
+
+**No live deployed URL.** The assignment offers a choice — a live URL, or a documented/scripted
+deployment path — and this took the documented path: no cloud provider account/credentials were
+available in this environment to actually deploy to. What's provided instead: `deploy.sh` (a
+deployment script) plus the instructions below, and everything in them has been validated *locally*
+against the real Docker images — see "What was and wasn't validated" at the end of this section.
+
+### Chosen approach: a single Docker-capable VM
+
+The assignment explicitly allows "a VM" as a deployment target, and this repository already has a
+complete, tested, provider-agnostic deployment specification: `docker-compose.yml`. Rather than
+building a second, parallel deployment mechanism (a Kubernetes manifest, a provider-specific
+blueprint, etc.) for a take-home whose Docker Compose setup already runs the entire required
+architecture correctly, the simplest production-appropriate option is to run *that same
+`docker-compose.yml`* on one VM with Docker installed — any provider works (a DigitalOcean droplet,
+an EC2 instance, a Fly.io VM, a Hetzner box, ...); none of the deployment steps are provider-specific.
+
+```
+                 Internet
+                    │
+                    ▼
+              (reverse proxy / TLS termination --
+               provider load balancer or Caddy/nginx;
+               not included, see "Not covered" below)
+                    │
+                    ▼
+              api (port 8000)
+                    │
+        ┌───────────┼───────────┐
+        │           │           │
+        ▼           ▼           ▼
+   PostgreSQL     Redis     celery-worker
+   (internal)   (internal)       │
+                                  ▼
+                            celery-beat
+                          (schedules jobs;
+                        celery-worker runs them)
+```
+
+Every arrow in this diagram is already how `docker-compose.yml` wires the five services together
+— nothing new to build, just where to run it.
+
+### Steps
+
+```bash
+# On the target VM:
+git clone <this-repository> && cd taskflow
+cp .env.example .env
+# Edit .env: set real values for JWT_SECRET_KEY, POSTGRES_PASSWORD, etc. --
+# see "Environment variables" above and "Production configuration" below.
+./deploy.sh
+```
+
+`deploy.sh`:
+
+1. Refuses to run without a `.env` file present (so a deploy can't silently proceed with the
+   placeholder values from `.env.example`).
+2. `docker compose up -d --build` — builds and starts all five services. `api`, `celery-worker`,
+   and `celery-beat` each declare `depends_on: postgres/redis` with `condition: service_healthy`
+   in `docker-compose.yml`, so this step itself already blocks until Postgres and Redis pass their
+   healthchecks before anything that needs them starts — no separate wait loop was needed for that.
+3. `docker compose exec api alembic upgrade head` — applies migrations.
+4. Polls `GET /health` until it responds, then prints the result.
+
+### Environment variables in production
+
+Same variables as local Docker (see "Environment variables" above), populated with real values
+instead of the placeholders in `.env.example`:
+
+- `JWT_SECRET_KEY` — must be a long random value, different from the example placeholder. Never
+  reuse the local-dev value.
+- `POSTGRES_PASSWORD` / database credentials — a real password, not `taskflow`.
+- `DATABASE_URL` / `REDIS_URL` / `CELERY_BROKER_URL` — if using the bundled `postgres`/`redis`
+  containers (the default), these stay pointed at the `postgres`/`redis` service names exactly as
+  in `.env.example`; only the credentials embedded in them change. If instead using an external
+  managed Postgres/Redis (see "Alternatives" below), these point at that provider's connection
+  strings instead.
+- `APP_ENV=production` — informational (read by `Settings.app_env`); nothing in the current code
+  branches on it yet, so setting it doesn't change runtime behavior today, but it's there for
+  future use (e.g. gating debug-only behavior) and to make the deployment's identity explicit in
+  logs/metrics.
+
+No secrets are hardcoded anywhere in the repository; everything above is environment-variable-only,
+matching every prior phase's configuration approach.
+
+### Deployment safety
+
+Only the `api` service should be reachable from the public internet. `postgres` and `redis` should
+sit on a private/internal network with no public IP or security-group rule permitting inbound
+access from outside the VM (or, on a managed-Postgres/Redis alternative, whatever the provider's
+"private networking only" option is called). `docker-compose.yml`'s `postgres`/`redis` port
+mappings (`POSTGRES_HOST_PORT`/`REDIS_HOST_PORT`) exist for **local development convenience** (so
+a developer can `psql`/`redis-cli` into them from their own machine) — in a real deployment on a
+VM with a public IP, those published ports should be removed or firewalled, since nothing external
+needs to reach Postgres/Redis directly; only the `api`/`celery-worker`/`celery-beat` containers do,
+over the internal Compose network, which doesn't require the host ports at all.
+
+### Not covered (explicitly out of scope for this phase)
+
+- **TLS/HTTPS termination.** `uvicorn` here serves plain HTTP on port 8000. A real deployment needs
+  a reverse proxy (Caddy, nginx, or the hosting provider's own load balancer/ingress) in front
+  handling TLS — not built here, since the specific mechanism is entirely dependent on which VM
+  provider/DNS setup is used, and the assignment's own architecture diagram for deployment doesn't
+  call for it explicitly.
+- **Database backups**, log aggregation/shipping, and horizontal scaling/multiple API replicas
+  behind a load balancer. All reasonable next steps for a real production deployment, all beyond
+  this assignment's stated scope.
+- **Zero-downtime deploys.** `deploy.sh` rebuilds and restarts containers; a brief interruption
+  during restart is expected. A real rolling-deploy setup would need multiple API replicas plus a
+  load balancer, which circles back to the "horizontal scaling" point above.
+
+### Alternatives considered
+
+Managed PaaS platforms (Render, Railway, Fly.io — all explicitly named as acceptable by the
+assignment) could each host this same five-service architecture (a web service for `api`,
+background-worker services for `celery-worker`/`celery-beat`, managed Postgres, managed Redis).
+They weren't built out as a second, parallel deployment path here: the VM + `docker-compose.yml`
+approach above is already complete, already validated locally, and works identically regardless of
+*which* VM provider is used — writing a platform-specific blueprint (e.g. a `render.yaml`) for one
+particular PaaS would add a second deployment mechanism to document and keep in sync, for a
+take-home where "the simplest production-appropriate option," per this phase's own instructions,
+is the one already sitting in this repository and proven to work.
+
+### What was and wasn't validated
+
+**Validated, locally, against the real Docker images** (this environment has no external VM or
+cloud account available): a full `docker compose up --build` bringing up all five services with
+the hardened (non-root) Dockerfile; `alembic upgrade head` against a clean database; `GET /`,
+`GET /health` (reporting real Postgres/Redis connectivity), and `GET /metrics` all responding
+correctly; a full signup → login → create project → create task → reassign → `GET /tasks` flow,
+confirming Redis cache invalidation still works; and the full notification pipeline end-to-end —
+watched `celery-beat` fire real scheduled scans and `celery-worker` process them, confirmed exactly
+one notification per event even across 5+ repeated scan cycles (live idempotency, not simulated).
+
+**Not validated:** an actual external deployment (no live URL — see the top of this section) and
+`deploy.sh` has not been executed against a real remote VM (no such VM was available in this
+environment) — its individual commands were, however, each run and verified manually during the
+validation above.
 
 ## Database schema
 
@@ -741,12 +897,60 @@ True end-to-end validation (an actual `celery worker` and `celery beat` process,
 broker) was run manually against the full Docker Compose stack — see "Running locally" below for
 the commands used.
 
+## Metrics and health
+
+### `GET /metrics`
+
+Prometheus exposition format via `prometheus-client` (`app/core/metrics.py`,
+`app/api/routes/metrics.py`). `MetricsMiddleware` records every request centrally — no route
+handler knows metrics exist:
+
+- **`http_requests_total`** (counter; labels: `method`, `path`, `status`) — total request count,
+  broken down by method/route/status.
+- **`http_errors_total`** (counter; same labels) — 4xx and 5xx responses only. A dedicated counter
+  rather than only relying on filtering `http_requests_total` by status, since the assignment asks
+  for error count as its own exposed figure.
+- **`http_request_duration_seconds`** (histogram; labels: `method`, `path`) — request latency.
+
+**Label cardinality is deliberately bounded.** `path` is the route's *registered template*
+(`request.scope["route"].path`, populated by Starlette's routing during `call_next()`) — e.g.
+`/tasks/{task_id}` — never the resolved URL, so the label set stays the size of the route table
+regardless of how many distinct tasks/projects/users exist. A request that matches no route at all
+(arbitrary or bot traffic) is labeled `"unmatched"` rather than the raw path, for the same reason.
+No label is ever a user id, task id, project id, email, or token — any of those would make a label
+grow without bound, one new value per distinct id/user ever seen, which is exactly the kind of
+unbounded-cardinality metric that makes a Prometheus instance's memory usage climb over time. Also
+never logged/exposed as a label: **`/health` and `/metrics` requests themselves are excluded from
+these metrics entirely** — they're polled continually by orchestrators/monitoring, not real
+application traffic, and counting that polling would mix a near-constant background rate into
+"requests by route" (verified by `test_health_and_metrics_endpoints_are_excluded_from_request_metrics`).
+
+Not implemented (out of scope for "basic operational metrics"): per-endpoint SLO/alerting rules,
+a Grafana dashboard, trace/span-level instrumentation. `/metrics` is unauthenticated, matching
+`/health` — in a real deployment, both would typically be reachable only from a private/internal
+network (the scraper), not the public internet; see "Deployment" → "Deployment safety".
+
+### `GET /health`
+
+Extends the check registry Phase 1 scaffolded for exactly this (`app/api/routes/health.py`) with
+real database and Redis checks. **Always returns HTTP 200.** This is a deliberate choice: `/health`
+is a *liveness* signal ("is the API process itself up and able to respond"), not a *readiness*
+gate. If it returned a non-2xx status whenever Postgres or Redis had a transient blip, a deployment
+platform's health-based restart policy could conclude the API container itself was dead and restart
+it — turning a few seconds of dependency flakiness into an actual API outage, which is a strictly
+worse outcome. Dependency health is still fully visible in the JSON body (`components.database`,
+`components.redis`, overall `status: "ok"|"degraded"`) for operators, dashboards, or a monitoring
+system that specifically wants to alert on `degraded` — it's just not encoded as the HTTP status
+code, which is what a naive orchestrator restart-on-failure policy actually keys off of.
+`test_health_check_stays_200_when_redis_is_down` verifies this directly.
+
 ## API endpoints
 
 | Method | Path | Auth required | Notes |
 |---|---|---|---|
-| GET | `/` | no | Phase 1 |
-| GET | `/health` | no | Phase 1 |
+| GET | `/` | no | liveness/welcome |
+| GET | `/health` | no | liveness + DB/Redis component checks (see "Metrics and health") |
+| GET | `/metrics` | no | Prometheus exposition format (see "Metrics and health") |
 | POST | `/auth/signup` | no | `409` on duplicate email |
 | POST | `/auth/login` | no | `401` on bad credentials |
 | GET | `/auth/me` | yes | current user, no password fields |
@@ -852,6 +1056,16 @@ regression check, and — the concurrency guarantee — five real threads on ind
 connections racing to insert the same `event_key`, asserting the database allows exactly one to
 succeed (see "Background jobs" → "Idempotency strategy").
 
+Phase 6 adds (`tests/test_metrics.py`, 7 tests; `tests/test_health.py`, +1 test): the metrics
+endpoint responds successfully with valid, parseable Prometheus exposition format containing the
+expected metric types; request and error counters change by the exact expected delta after real
+requests (not merely "a value exists"); a successful response never inflates the error counter;
+`/health`/`/metrics` polling doesn't inflate request counts; a real signup's email, password, and
+issued JWT never appear anywhere in `/metrics` output; and `/health` stays `200` with
+`status: "degraded"` when Redis is simulated as down. All counter assertions check the *change* in
+a value across a request, never its absolute value, since the underlying Prometheus registry is
+one process-global object shared across the whole test run, not reset per test.
+
 Testing Celery without a running worker/broker uses Celery's **eager** mode plus a
 transaction-sharing session factory — see "Background jobs" → "Testing without a running worker
 or broker" above for exactly how and why.
@@ -865,6 +1079,37 @@ ruff check .
 `B008` (flagging `Depends(...)` in argument defaults) is disabled project-wide — it's FastAPI's
 documented, idiomatic dependency-injection pattern, not the mutable-default-argument bug the rule
 exists to catch.
+
+## Continuous integration
+
+`.github/workflows/ci.yml` runs on every push and pull request:
+
+1. Checkout, set up Python 3.11.
+2. `pip install -e ".[dev]"`.
+3. `ruff check .` — the job fails if this fails.
+4. `alembic upgrade head` against a clean PostgreSQL service container — an **independent**
+   validation of the migration chain, since `pytest`'s own schema setup
+   (`Base.metadata.create_all`, see "Running tests") doesn't go through Alembic at all and
+   wouldn't otherwise catch a broken migration.
+5. `pytest` — the same full suite run locally, not a reduced CI-only subset, against PostgreSQL
+   and Redis **service containers** with health checks the job waits on (never a database/Redis
+   assumed to already be running on some external machine).
+
+None of these steps suppress or ignore failures (no `continue-on-error`, no `|| true`); a failing
+lint or test step fails the workflow, which is GitHub Actions' default behavior for a `run:` step
+and needed no extra configuration to get right. All credentials used are test-only values scoped
+to the job's own ephemeral service containers (e.g. `JWT_SECRET_KEY: ci-test-secret-not-for-
+production`) — not production secrets, safe to commit.
+
+**Validated:** every command the workflow runs was executed locally against fresh, disposable
+Postgres/Redis containers with *no* `.env` file present and every setting supplied purely through
+the same environment variables the workflow sets (mirroring a CI runner exactly) — `pip install`,
+`ruff check .`, `alembic upgrade head`, and `pytest` (125 tests) all passed. The workflow YAML was
+also parsed to confirm it's syntactically valid. **Not validated:** an actual run on GitHub's
+infrastructure — this repository has no configured Git remote in this environment, so the
+workflow has never executed on GitHub's own runners. Per the assignment ("It doesn't need a live
+green run — the config itself is the deliverable"), this is expected; the config is the
+deliverable.
 
 ## Security decisions
 
@@ -983,11 +1228,45 @@ Phase 5:
   simpler to reason about than deriving a stable key from mutation contents, and is sufficient
   because it only needs to be stable across *retries of the same job* (which reuse the same
   argument), not across independent reassignments (which are supposed to be distinguishable).
-- **The Celery container processes run as root** (the default for the `python:3.11-slim` base
-  image, unchanged from `api`'s existing Dockerfile). Celery itself warns about this on startup.
-  Not addressed here — a non-root `USER` in the Dockerfile is a reasonable hardening step for a
-  real deployment, out of scope for this phase's focus on job correctness.
+- **The Celery container processes ran as root**, flagged here as a known gap. **Resolved in
+  Phase 6** — see "Docker setup"; all three (`api`/`celery-worker`/`celery-beat`) now run as a
+  non-root user.
 
-## What's next (Phase 6+)
+Phase 6:
 
-`/metrics`, CI pipeline, and deployment.
+- **`/health` always returns HTTP 200, even when a dependency check fails.** A deliberate
+  liveness-vs-readiness distinction, not an oversight — see "Metrics and health" for the full
+  reasoning (a naive non-2xx-triggers-restart policy would turn a brief Postgres/Redis blip into
+  an actual API outage). Dependency status is still visible in the response body.
+- **No live deployed URL; the documented/scripted deployment path was chosen instead**, since no
+  cloud provider account was available in this environment. `deploy.sh` and the "Deployment"
+  section's steps are validated command-by-command locally against the real Docker images, but
+  `deploy.sh` itself has not run against a real external VM, and there is no externally-reachable
+  URL to check. Explicitly not overstated as "deployed" anywhere in this README.
+- **A single VM running `docker-compose.yml`, not a platform-specific blueprint (Render/Railway/
+  Fly.io), was the chosen deployment path.** The assignment allows any of these; the VM approach
+  reuses infrastructure that already exists and is already validated in this repository, rather
+  than introducing and maintaining a second, provider-specific deployment mechanism for a
+  take-home. See "Deployment" → "Alternatives considered".
+- **TLS termination, backups, log aggregation, and horizontal scaling are explicitly out of
+  scope** for the deployment path documented here — see "Deployment" → "Not covered" for why each
+  one is a real next step for production but not part of what this phase asks for.
+- **`APP_ENV` is read into `Settings` but nothing currently branches on it.** Set to `production`
+  in the deployment instructions for identification purposes (logs, future use) even though it
+  doesn't change behavior yet — not a broken feature, just not wired to anything yet because
+  nothing in the current system needs an environment-conditional code path.
+- **CI has not run on GitHub's own infrastructure** — this repository has no configured Git
+  remote in this environment. Every command the workflow runs was verified locally instead (see
+  "Continuous integration"), consistent with the assignment's explicit allowance that CI "doesn't
+  need a live green run."
+
+## What's next
+
+All phases the assignment specifies are implemented. What would still be worth a final review
+pass: an end-to-end audit re-reading the original assignment against the actual implementation one
+more time looking for gaps; a check of whether any README claim has drifted from the code it
+describes; and a look at whether the incremental-commit history as a whole still tells a clean,
+readable story. None of these are new features — see "Assumptions and tradeoffs" throughout this
+README for the specific, already-identified things a real production system would still want
+(TLS termination, backups, horizontal scaling, cache-stampede protection, a transactional outbox
+for notification queuing, and the due-date-versioning limitation noted under "Background jobs").
