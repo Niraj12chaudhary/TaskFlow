@@ -104,3 +104,16 @@ def auth_headers(
     signup(client, email, password)
     token = login(client, email, password).json()["access_token"]
     return {"Authorization": f"Bearer {token}"}
+
+
+def create_project(client: TestClient, headers: dict[str, str], name: str = "Project") -> str:
+    response = client.post("/projects", json={"name": name}, headers=headers)
+    return response.json()["id"]
+
+
+def create_task(
+    client: TestClient, headers: dict[str, str], project_id: str, **overrides: object
+) -> dict:
+    payload = {"title": "Task"} | overrides
+    response = client.post(f"/projects/{project_id}/tasks", json=payload, headers=headers)
+    return response.json()
