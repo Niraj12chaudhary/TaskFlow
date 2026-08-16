@@ -12,6 +12,7 @@ from app.models.task import Task, TaskStatus
 from app.models.user import User
 from app.schemas.task import TaskCreate, TaskFilters, TaskListResponse, TaskRead, TaskUpdate
 from app.services import project_service, task_service
+from app.workers.tasks import queue_reassignment_notification
 
 # Two routers because the assignment calls for two URL shapes (project-scoped
 # creation/listing, and flat /tasks for retrieval/update/delete/global
@@ -126,7 +127,9 @@ def update_task(
     current_user: User = Depends(get_current_user),
 ) -> Task:
     task = task_service.get_task_for_owner(db, task_id, current_user.id)
+    old_assignee_id = task.assignee_id  # captured before update_task mutates task in place
     updated = task_service.update_task(db, task, payload)
+
     # current_user.id is the task's project's owner_id here -- get_task_for_
     # owner already proved that. A status/assignee/due_date change (the
     # fields GET /tasks can filter/reassign on) can move this task in or out
@@ -137,6 +140,19 @@ def update_task(
     # assignee who isn't the owner never had a cached view of it to begin
     # with.
     task_cache.invalidate_user_task_cache(current_user.id)
+
+    # Only queue a notification for an *actual* change of assignee to a real
+    # user -- not merely because "assignee_id" was present in the request
+    # body (re-supplying the same value, or omitting the field entirely,
+    # both leave updated.assignee_id == old_assignee_id and are no-ops
+    # here), and not when the task is simply unassigned (no recipient).
+    # Queued only after the DB commit above has already succeeded, per
+    # README "Background jobs" -- a failure to queue never rolls back or
+    # fails the request.
+    new_assignee_id = updated.assignee_id
+    if new_assignee_id is not None and new_assignee_id != old_assignee_id:
+        queue_reassignment_notification(updated.id, new_assignee_id)
+
     return updated
 
 
