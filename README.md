@@ -2,8 +2,9 @@
 
 Task Management API with Notifications — a backend take-home assignment implemented
 incrementally, phase by phase. This README reflects **Phase 1 (project foundation)**,
-**Phase 2 (domain models, authentication, project CRUD/authorization)**, and **Phase 3
-(task CRUD, task authorization, filtering, and pagination)**.
+**Phase 2 (domain models, authentication, project CRUD/authorization)**, **Phase 3
+(task CRUD, task authorization, filtering, and pagination)**, and **Phase 4
+(Redis-backed caching for `GET /tasks`)**.
 
 ## Phase status
 
@@ -14,8 +15,11 @@ incrementally, phase by phase. This README reflects **Phase 1 (project foundatio
 - **Phase 3 — done.** Full Task CRUD, task authorization (reusing Phase 2's ownership model),
   `GET /tasks` filtering (status, assignee, due-date range, composable) with pagination and
   deterministic ordering.
-- **Not yet implemented:** Redis-backed caching, Celery notification jobs, `/metrics`, CI
-  pipeline, deployment. See "What's next" at the bottom.
+- **Phase 4 — done.** Cache-aside Redis caching for `GET /tasks` only: user-scoped, deterministic
+  cache keys, finite TTL, explicit invalidation on every task mutation, and graceful fallback to
+  PostgreSQL if Redis is unavailable.
+- **Not yet implemented:** Celery notification jobs, `/metrics`, CI pipeline, deployment. See
+  "What's next" at the bottom.
 
 ## Architecture overview
 
@@ -27,7 +31,11 @@ app/
 │   └── routes/             # HTTP layer — one router module per resource area
 │       ├── auth.py           # signup / login / me
 │       ├── projects.py       # project CRUD
-│       └── tasks.py          # task CRUD, filtering, pagination
+│       └── tasks.py          # task CRUD, filtering, pagination, cache-aside GET /tasks
+├── cache/
+│   ├── redis.py            # Shared Redis client + failure-safe GET/SET/SADD/DEL wrappers
+│   ├── keys.py              # Deterministic task-list cache key builder
+│   └── task_cache.py         # Cache-aside get/set + invalidation for task lists
 ├── core/
 │   ├── config.py          # Pydantic Settings
 │   ├── logging.py
@@ -55,11 +63,18 @@ There's no repository abstraction layer between services and SQLAlchemy — with
 straightforward queries, an extra layer would be indirection without payoff. Services call
 SQLAlchemy directly.
 
+`app/cache/` is a peer of `services/`, not a wrapper around it: `task_service.list_tasks` (the
+Postgres query) knows nothing about Redis, and `app/cache/task_cache.py` knows nothing about
+SQLAlchemy — the route in `api/routes/tasks.py::list_tasks` is the only place that wires them
+together (cache lookup → on miss, call the service → write the result back). See "Caching
+architecture" below.
+
 ## Technology stack
 
 - **Python 3.11**, **FastAPI** for the HTTP layer.
 - **PostgreSQL** via **SQLAlchemy 2.x** (`psycopg` v3 driver) and **Alembic** for migrations.
-- **Redis** — provisioned since Phase 1; caching logic lands in a later phase.
+- **Redis** (`redis` / redis-py) — cache-aside caching for `GET /tasks` as of Phase 4; provisioned
+  since Phase 1.
 - **Pydantic Settings** for configuration; **email-validator** for `EmailStr` validation.
 - **Argon2** (`argon2-cffi`) for password hashing, **PyJWT** for access tokens.
 - **Pytest** + **httpx** (via `fastapi.testclient`) for tests, **Ruff** for lint.
@@ -114,6 +129,7 @@ See `.env.example` for the full list with placeholder values. Highlights:
 | `APP_ENV` | `development` / `production` etc. |
 | `DATABASE_URL` | SQLAlchemy connection string (psycopg v3 driver) |
 | `REDIS_URL` | Redis connection string |
+| `TASK_LIST_CACHE_TTL_SECONDS` | TTL (seconds) for cached `GET /tasks` responses; default `60` (see "Caching architecture") |
 | `JWT_SECRET_KEY` / `JWT_ALGORITHM` / `JWT_ACCESS_TOKEN_EXPIRE_MINUTES` | JWT signing config used by `core/security.py` |
 | `API_HOST_PORT` / `POSTGRES_HOST_PORT` / `REDIS_HOST_PORT` | Host-side port overrides for `docker compose` (default 8000/5432/6379); container-to-container traffic always uses the service names/internal ports and is unaffected |
 
@@ -323,6 +339,196 @@ The API is UTC/timezone-aware end to end:
 - Overdue detection (comparing `due_date` against "now") is explicitly **not** implemented yet —
   that's the background-notification phase's job.
 
+## Caching architecture
+
+`GET /tasks` (the global listing) is cache-backed with Redis, using the cache-aside pattern.
+**`GET /projects/{id}/tasks` (the project-scoped listing) is deliberately *not* cached** — the
+assignment's cache requirement names `GET /tasks` specifically, and caching a second endpoint
+would double the invalidation surface for no required benefit. No other endpoint is cached.
+
+```
+GET /tasks
+     │
+     ▼
+Authentication / Authorization (existing, unchanged)
+     │
+     ▼
+Build deterministic cache key  (app/cache/keys.py)
+     │
+     ▼
+   Redis GET
+   ╱      ╲
+ HIT      MISS
+  │          │
+  │          ▼
+  │   task_service.list_tasks()   (unchanged Phase 3 query — Postgres)
+  │          │
+  │          ▼
+  │       Redis SET (+ add key to this user's index set)
+  │          │
+  ▼          ▼
+   Same TaskListResponse, either way
+```
+
+The response is byte-for-byte the same shape regardless of source: both paths return a
+`TaskListResponse`, and the cached path deserializes straight back into that same Pydantic model
+(`TaskListResponse.model_validate_json(...)`), so the cache is transparent to callers.
+
+### Redis client
+
+`app/cache/redis.py` holds one module-level `redis.Redis` client built from the existing
+`REDIS_URL` setting — the same configuration Phase 1 already wired up, not a second mechanism.
+redis-py's client is backed by a connection pool and opens sockets lazily per command, returning
+them to the pool afterward, so this single shared instance doesn't hold a connection open just by
+existing and is safe to reuse across requests (mirrors `app/db/session.py`'s module-level SQLAlchemy
+`engine`). Connect/read timeouts are set to 2 seconds so a hung/unreachable Redis degrades quickly
+instead of making every request wait.
+
+### Cache key design
+
+```
+taskflow:v1:tasks:user:<user_id>:status:<status>:assignee:<assignee_id>:from:<due_date_from>:to:<due_date_to>:page:<page>:size:<page_size>
+```
+
+Built by `app/cache/keys.py::build_task_list_cache_key`. Every field that can change the response
+is encoded, in a fixed order, so identical inputs always produce an identical key:
+
+- **`v1`** — a version segment. Bumping it after a future response-shape/query-semantics change
+  makes every new key an automatic miss against old entries, with nothing to manually clear (old
+  entries just age out via TTL).
+- **`user:<user_id>`** — the authenticated caller's ID, always present. This is what makes
+  cross-user leakage structurally impossible: two different users querying with byte-identical
+  filters always get different keys, so a lookup can never return one user's data to another (see
+  "User isolation" below).
+- **`status` / `assignee` / `from` / `to`** — each optional filter, or the literal string `none`
+  when omitted, so "no filter" is itself a distinct, deterministic key segment rather than an
+  ambiguous absence.
+- **`page` / `size`** — pagination, since each page is a genuinely different response.
+
+`due_date_from`/`due_date_to` are normalized to UTC (`.astimezone(UTC).isoformat()`) before being
+placed in the key — two request strings for the same instant (`...Z` vs `...+00:00`) would
+otherwise risk producing different key text for what should be the same cache entry. `status` uses
+the enum's plain string value, not its Python repr. No part of the key is built with Python's
+built-in `hash()` (not stable across processes/restarts) or from unordered/serialized query
+params — every segment is written in a fixed position by the function itself.
+
+### User isolation
+
+Guaranteed structurally, not by convention: the cache key format makes it *impossible* to build a
+key for one user that collides with another's, because `user:<user_id>` is always the second
+segment. There's no code path that could accidentally omit it (it isn't an optional filter — it's
+a required parameter of `build_task_list_cache_key`). Verified directly by
+`test_user_isolation_cache_cannot_leak_between_users` in `tests/test_task_cache.py`.
+
+### Cached response format
+
+The cached value is `TaskListResponse.model_dump_json()` — the exact same Pydantic schema the API
+returns, serialized to JSON — not a pickled SQLAlchemy object and not a bespoke cache-only
+structure. Pydantic's JSON mode already handles UUIDs, timezone-aware datetimes, and enum values
+correctly, so there's no custom encoder to write or keep in sync with the schema.
+
+### TTL
+
+`TASK_LIST_CACHE_TTL_SECONDS` (default **60**), read from `Settings`, applied by
+`app/cache/task_cache.py::set_cached_task_list` — never hardcoded inside the caching logic itself.
+Because invalidation (below) is the primary consistency mechanism, TTL functions as a safety net:
+it bounds staleness for the rare case invalidation is ever missed (e.g. a DB row changed outside
+the API), rather than being relied on as the only thing keeping responses fresh. 60 seconds is a
+reasonable default for a task-management tool where a "list my tasks" view doesn't need
+sub-second freshness; it's configuration, so it's trivial to tighten or loosen per environment.
+
+### Invalidation strategy
+
+The assignment explicitly treats a stale read after a task update as a bug, so invalidation is
+deliberately coarse rather than clever: **every write to `POST/PATCH/DELETE /tasks`(`/projects/
+{id}/tasks` for create) invalidates *all* of the affected user's cached `GET /tasks` variants**,
+via `app/cache/task_cache.py::invalidate_user_task_cache`. A single task mutation can affect an
+unbounded number of cached variants — every status filter, every assignee filter, every date
+range, every page — so rather than guess which specific keys are now stale, each write is tracked
+in a per-user Redis **set** as it's created:
+
+```
+SADD taskflow:v1:tasks:index:user:<user_id> <cache_key>   # on every cache write
+```
+
+and invalidation deletes exactly what's tracked, with no `KEYS`/`SCAN` over the keyspace:
+
+```
+SMEMBERS taskflow:v1:tasks:index:user:<user_id>   # -> every key ever cached for this user
+DEL <those keys>
+DEL taskflow:v1:tasks:index:user:<user_id>
+```
+
+The index set's own TTL is refreshed to match the cache TTL on every write, so it doesn't
+accumulate forever for a user who reads `/tasks` but never triggers a mutation again — it expires
+alongside its own contents rather than needing separate cleanup.
+
+**Which user's namespace gets invalidated, and why that's sufficient:** in this data model, only
+the *project owner* can ever see a task via `GET /tasks` — an assignee who isn't the owner has no
+authorization over the task at all (see "Authorization" above), and therefore never had a cached
+view of it to invalidate in the first place. So:
+
+- **Create** (`POST /projects/{id}/tasks`) invalidates the project owner's namespace (the caller,
+  since project ownership was already verified to reach this endpoint).
+- **Update** (`PATCH /tasks/{id}`, including reassignment) invalidates the project owner's
+  namespace. Changing `assignee_id` doesn't require invalidating a *different* user's cache,
+  because the previous/new assignee's visibility of the task was never determined by
+  `assignee_id` to begin with — only by project ownership, which doesn't change on reassignment.
+- **Delete** (`DELETE /tasks/{id}`) invalidates the project owner's namespace.
+
+`test_assignee_update_invalidates_cache` in `tests/test_task_cache.py` verifies the practical
+consequence of this directly: after reassignment, the *owner's* `?assignee_id=<old>` view no
+longer includes the task and their `?assignee_id=<new>` view does.
+
+### Mutation ordering and Redis failure behavior
+
+PostgreSQL remains the sole source of truth. The route handlers call the DB mutation first and
+only invalidate the cache after that commit has already succeeded:
+
+```
+PATCH /tasks/{id}  →  Postgres UPDATE + commit  →  (only if that succeeded) invalidate Redis  →  response
+```
+
+If the database write fails, invalidation is never attempted — there's nothing to invalidate, and
+the (unmodified) cache is still correct. If Redis is unavailable:
+
+- **On `GET /tasks`:** every Redis call is wrapped (`app/cache/redis.py`'s `safe_*` functions)
+  to catch `redis.RedisError`, log a `WARNING` (with the key involved, never the request body,
+  headers, JWT, or password), and return a miss/no-op rather than raising. A Redis outage
+  degrades `GET /tasks` to "always hits Postgres," not to a `500`.
+  Verified by `test_get_tasks_falls_back_to_database_when_redis_is_down`.
+- **On a mutation:** the same wrappers mean a failed cache write or a failed invalidation is
+  logged and swallowed — the mutation's HTTP response still reflects the successful database
+  change. The tradeoff is explicit: a mutation that fails to invalidate (because Redis happened to
+  be down at that moment) can leave a stale entry alive until its TTL expires, up to 60 seconds by
+  default. This is judged an acceptable tradeoff for this assignment's scope — the alternative
+  (failing the mutation because the cache couldn't be told about it) would make the cache more
+  important than the database it's caching, which is backwards. Verified by
+  `test_mutations_succeed_when_redis_is_down`.
+
+### Deliberately not implemented (documented, not silently skipped)
+
+- **No cache-stampede prevention** (distributed locks, request coalescing, etc.). At this
+  assignment's scale a thundering-herd on a single cache-miss key isn't a real risk; if it became
+  one under much higher concurrency, the standard next step is a short-lived per-key lock (e.g.
+  `SET key value NX EX 5`) so only one request repopulates a given key while others either wait
+  briefly or read the slightly-stale previous value.
+- **No cross-user/global cache-clear endpoint.** Not asked for, and the version prefix already
+  gives a manual escape hatch (bump `CACHE_KEY_VERSION`) if the whole cache ever needs to be
+  invalidated at once.
+
+### Testing without depending on a developer's local Redis
+
+`tests/conftest.py` points `app.cache.redis.redis_client` at a dedicated Redis **logical DB**
+(index 15, well away from the default 0) for the duration of each test, flushing it before and
+after — the same isolation principle as the Postgres `<db>_test` database, just using Redis's
+built-in DB-index feature instead of a second server. A real Redis must be reachable at
+`REDIS_URL` before running `pytest` (`docker compose up -d redis`, or `postgres redis` together).
+"Redis unavailable" tests use a small in-test stand-in object whose methods all raise
+`redis.ConnectionError`, rather than trying to point at a genuinely unreachable host — that keeps
+the failure deterministic and instant instead of depending on OS-specific connection-refused/
+timeout behavior.
+
 ## API endpoints
 
 | Method | Path | Auth required | Notes |
@@ -337,12 +543,12 @@ The API is UTC/timezone-aware end to end:
 | GET | `/projects/{id}` | yes | `404` if not found/not owned |
 | PATCH | `/projects/{id}` | yes | partial update, `404` if not found/not owned |
 | DELETE | `/projects/{id}` | yes | `204`, `404` if not found/not owned |
-| POST | `/projects/{id}/tasks` | yes | create; `404` if project not found/not owned; `422` on invalid status/assignee/due_date |
-| GET | `/projects/{id}/tasks` | yes | list that project's tasks; supports the same filters/pagination as `GET /tasks` |
-| GET | `/tasks` | yes | list caller's tasks across all owned projects; filterable, paginated |
+| POST | `/projects/{id}/tasks` | yes | create; `404` if project not found/not owned; `422` on invalid status/assignee/due_date; invalidates the owner's task-list cache |
+| GET | `/projects/{id}/tasks` | yes | list that project's tasks; same filters/pagination as `GET /tasks`; **not** cached (see "Caching architecture") |
+| GET | `/tasks` | yes | list caller's tasks across all owned projects; filterable, paginated; **Redis-cached** (cache-aside, see "Caching architecture") |
 | GET | `/tasks/{id}` | yes | `404` if not found/not owned (via project) |
-| PATCH | `/tasks/{id}` | yes | partial update, `404` if not found/not owned, `422` on invalid assignee |
-| DELETE | `/tasks/{id}` | yes | `204`, `404` if not found/not owned |
+| PATCH | `/tasks/{id}` | yes | partial update, `404` if not found/not owned, `422` on invalid assignee; invalidates the owner's task-list cache |
+| DELETE | `/tasks/{id}` | yes | `204`, `404` if not found/not owned; invalidates the owner's task-list cache |
 
 Interactive docs (request/response schemas, auth requirement, status codes) are at `/docs`,
 generated directly from the FastAPI routes and Pydantic schemas — nothing here is hand-maintained
@@ -374,7 +580,10 @@ disallows SQLite, and the whole point of testing constraints/cascades is that th
 Postgres. `tests/conftest.py`:
 
 - Derives a `<database>_test` database from `DATABASE_URL` and creates it if missing (a Postgres
-  server must be reachable — e.g. `docker compose up -d postgres` — before running `pytest`).
+  server must be reachable — e.g. `docker compose up -d postgres redis` — before running
+  `pytest`; `redis` is needed too as of Phase 4, see below).
+- Points the Redis client at a dedicated logical DB (index 15) for each test, flushing it before
+  and after, so cache tests are isolated from a developer's local Redis and from each other.
 - Rebuilds the schema from the current SQLAlchemy models (`Base.metadata.drop_all`/`create_all`)
   at session start, independent of the Alembic migration chain, so model/test drift can't hide
   behind a stale migration.
@@ -402,6 +611,15 @@ range, all pairwise/triple combinations, each ANDed correctly), that filtered/un
 page/page_size, the `page_size` boundary at 100 and rejection above it, invalid `page`/`page_size`,
 an empty page past the last one, `total`/`pages` correctness, and a full-scan-across-pages check
 that every created task appears exactly once with no duplicates or gaps).
+
+Phase 4 adds (`tests/test_task_cache.py`): cache key determinism (different status/page/user all
+produce different keys, identical inputs produce identical keys), a real cache miss followed by a
+real cache hit that's verified by monkeypatching `task_service.list_tasks` with a call-counting
+wrapper and asserting it only ran once across two identical requests (not just "a Redis key
+exists"), cross-user isolation, invalidation on create/status-update/assignee-update/
+due-date-update/delete (the status-update case is the assignment's stale-read scenario
+verbatim), Redis-outage fallback for both reads and writes, and that a cached entry's TTL is
+finite and matches configuration.
 
 ## Running linting
 
@@ -478,9 +696,32 @@ Phase 3:
   would scale better for very deep pages but adds complexity (opaque cursor encoding, no more
   "jump to page N") not asked for here.
 
-## What's next (Phase 4+)
+Phase 4:
 
-Redis-backed `/tasks` caching with invalidation on write (Phase 3 deliberately isolated the query
-logic in `task_service.list_tasks` so a cache lookup can wrap it without rewriting the endpoint),
+- **`GET /projects/{id}/tasks` is not cached**, only `GET /tasks` — see "Caching architecture."
+  A required scope decision, not an oversight: caching both would mean two invalidation surfaces
+  to keep correct for one requirement that only names the global listing.
+- **Invalidation deletes a user's entire task-list cache namespace on every mutation**, rather
+  than computing exactly which cached variants a given change affects. Precise invalidation is
+  possible in principle (e.g. only invalidate `status=<old>` and `status=<new>` on a status
+  change) but requires either parsing/pattern-matching cache keys or maintaining a much richer
+  index (which pages/filters currently contain which task IDs) — meaningfully more moving parts
+  for a benefit that doesn't matter until cache traffic and per-user cache size are both large.
+  Coarse, whole-namespace invalidation is simple, obviously correct (it can't miss a stale
+  variant, only ever over-invalidate), and directly satisfies "stale reads are a bug."
+- **A failed cache write/invalidation does not fail or retry the mutation.** The database is the
+  source of truth; a mutation that "succeeded in Postgres but couldn't tell Redis" still leaves
+  the system correct once the stale entry's TTL (default 60s) expires. The alternative — failing
+  the HTTP request because the cache couldn't be updated — would make a best-effort cache a hard
+  dependency for writes, which is the wrong tradeoff for what a cache is for.
+- **No cache-stampede protection** (no distributed lock around cache repopulation) — not needed
+  at this scale; documented as a known next step under "Deliberately not implemented" above.
+- **TTL default of 60 seconds** is a judgment call for a take-home, not a measured value — real
+  usage patterns (how often the same `GET /tasks` query repeats, how tolerable a few seconds of
+  staleness is) would inform tuning this in a real deployment. It's configuration
+  (`TASK_LIST_CACHE_TTL_SECONDS`) specifically so it can be tuned without a code change.
+
+## What's next (Phase 5+)
+
 Celery-based notification generation (overdue tasks, reassignment) as background jobs, `/metrics`,
 CI pipeline, and deployment.
