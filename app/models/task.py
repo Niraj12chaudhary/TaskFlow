@@ -3,7 +3,7 @@ import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import DateTime, Enum, ForeignKey, String, Text, Uuid
+from sqlalchemy import DateTime, Enum, ForeignKey, Index, String, Text, Uuid
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
@@ -24,11 +24,18 @@ class TaskStatus(enum.StrEnum):
 class Task(TimestampMixin, Base):
     __tablename__ = "tasks"
 
+    # (project_id, created_at) below is a superset of a plain project_id
+    # index (leftmost-prefix rule) and additionally lets Postgres satisfy
+    # "WHERE project_id = X ORDER BY created_at" from a single index scan --
+    # the exact shape of GET /projects/{id}/tasks -- so there's no separate
+    # single-column project_id index.
+    __table_args__ = (Index("ix_tasks_project_id_created_at", "project_id", "created_at"),)
+
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
 
     # A task cannot outlive its project.
     project_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True
+        ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
     )
 
     title: Mapped[str] = mapped_column(String(200), nullable=False)
