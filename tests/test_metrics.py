@@ -97,6 +97,40 @@ def test_health_and_metrics_endpoints_are_excluded_from_request_metrics(
     assert after == before
 
 
+def _label_values(text: str, metric_name: str, label: str) -> set[str]:
+    values = set()
+    for family in text_string_to_metric_families(text):
+        for sample in family.samples:
+            if sample.name == metric_name and label in sample.labels:
+                values.add(sample.labels[label])
+    return values
+
+
+def test_unmatched_routes_get_a_bounded_label_not_the_raw_path(client: TestClient) -> None:
+    client.get("/this-path-does-not-exist")
+    client.get("/neither-does-this-one")
+
+    paths = _label_values(_metrics_text(client), "http_requests_total", "path")
+
+    assert "unmatched" in paths
+    assert "/this-path-does-not-exist" not in paths
+    assert "/neither-does-this-one" not in paths
+
+
+def test_docs_endpoints_get_their_own_path_label_not_unmatched(client: TestClient) -> None:
+    """FastAPI's built-in /docs, /redoc, /openapi.json are real, working
+    routes that don't populate request.scope["route"] the way ordinary
+    routes do -- without special-casing them, MetricsMiddleware would lump
+    them into the same "unmatched" bucket as genuine 404s/bot traffic."""
+    client.get("/docs")
+    client.get("/openapi.json")
+
+    paths = _label_values(_metrics_text(client), "http_requests_total", "path")
+
+    assert "/docs" in paths
+    assert "/openapi.json" in paths
+
+
 def test_metrics_do_not_expose_sensitive_information(client: TestClient) -> None:
     email = "metrics_secret_probe@example.com"
     password = "super-secret-password-123"

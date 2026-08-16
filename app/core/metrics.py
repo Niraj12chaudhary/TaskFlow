@@ -34,6 +34,14 @@ ERROR_COUNT = Counter(
 # of self-referential noise the metrics endpoint should avoid creating.
 _EXCLUDED_PATHS = {"/health", "/metrics"}
 
+# FastAPI's built-in docs endpoints are real, low-cardinality, working
+# routes, but -- unlike every route added through an APIRouter -- they
+# don't populate request.scope["route"], so without this they'd fall into
+# the same "unmatched" bucket as genuine 404s/bot traffic. Listed by exact
+# path (not pattern-matched) since this is the fixed, framework-defined set
+# for this app's default docs_url/redoc_url/openapi_url.
+_KNOWN_UNROUTED_PATHS = {"/docs", "/redoc", "/openapi.json"}
+
 
 class MetricsMiddleware(BaseHTTPMiddleware):
     async def dispatch(
@@ -51,7 +59,12 @@ class MetricsMiddleware(BaseHTTPMiddleware):
         # "unmatched" label instead of the raw path, so they can't create
         # unbounded distinct label values either.
         route = request.scope.get("route")
-        path = route.path if route is not None else "unmatched"
+        if route is not None:
+            path = route.path
+        elif request.url.path in _KNOWN_UNROUTED_PATHS:
+            path = request.url.path
+        else:
+            path = "unmatched"
         method = request.method
         status = str(response.status_code)
 
