@@ -82,6 +82,7 @@ def test_deleting_task_cascades_to_notifications(db_session: Session) -> None:
             task_id=task.id,
             type=NotificationType.TASK_OVERDUE,
             message="Task is overdue",
+            event_key=f"overdue:{task.id}:test",
         )
     )
     db_session.commit()
